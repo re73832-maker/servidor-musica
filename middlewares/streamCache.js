@@ -97,8 +97,12 @@ function streamCacheMiddleware(req, res, next) {
   const formato = (req.query.formato || req.query.calidad || req.query.format || 'mp3').trim().toLowerCase();
   const forzarFresco = req.query.fresco === 'true' || req.query.nocache === 'true' || req.headers['cache-control'] === 'no-cache';
 
-  // Clave canónica preferente: videoId_formato o busqueda_formato
-  const claveCache = videoId ? `${videoId}_${formato}` : (busqueda ? `${busqueda}_${formato}` : null);
+  // Clave canónica: incluir videoId y busqueda (q) cuando estén presentes para no mezclar consultas distintas
+  const partesClave = [];
+  if (videoId) partesClave.push(videoId);
+  if (busqueda) partesClave.push(busqueda);
+  partesClave.push(formato);
+  const claveCache = (videoId || busqueda) ? partesClave.join('_') : null;
 
   if (!claveCache || forzarFresco) {
     return next();
@@ -113,7 +117,10 @@ function streamCacheMiddleware(req, res, next) {
       titulo: cacheHit.titulo,
       artista: cacheHit.artista,
       duracion: cacheHit.duracion,
-      downloadUrl: cacheHit.downloadUrl
+      downloadUrl: cacheHit.downloadUrl,
+      ...(cacheHit.calidad ? { calidad: cacheHit.calidad } : {}),
+      ...(cacheHit.formatoReal ? { formatoReal: cacheHit.formatoReal } : {}),
+      ...(cacheHit.proveedor ? { proveedor: cacheHit.proveedor } : {})
     });
   }
 

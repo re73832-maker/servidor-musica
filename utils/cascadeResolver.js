@@ -576,10 +576,19 @@ async function resolverNativoYtdl(videoUrl) {
 
     if (mejorFormato && mejorFormato.url) {
       const bitrate = mejorFormato.audioBitrate || 128;
-      console.log(`[Nivel 1 Éxito]: Stream nativo resuelto (${bitrate} kbps, itag ${mejorFormato.itag || '?'})`);
+      const mimeStr = String(mejorFormato.mimeType || '').toLowerCase();
+      const formatoReal = mimeStr.includes('audio/mp4')
+        ? 'm4a'
+        : mimeStr.includes('audio/webm')
+          ? 'webm'
+          : mimeStr.includes('audio/mpeg')
+            ? 'mp3'
+            : 'm4a';
+      console.log(`[Nivel 1 Éxito]: Stream nativo resuelto (${bitrate} kbps, ${formatoReal}, itag ${mejorFormato.itag || '?'})`);
       return {
         url: mejorFormato.url,
         calidad: `${bitrate}k`,
+        formatoReal,
         nivel: 1,
         proveedor: 'ytdl-native-stream'
       };
@@ -665,10 +674,13 @@ async function resolverSoundCloudDirecto(titulo = '', artista = '', duracionRef 
 
       if (streamResp.data && streamResp.data.url) {
         const esHls = transcoding.format?.protocol === 'hls';
-        console.log(`[Nivel 2 SoundCloud Éxito]: "${tr.title}" (${durSeg}s, ${esHls ? 'HLS' : 'MP3'})`);
+        const mimeSc = String(transcoding.format?.mime_type || '').toLowerCase();
+        const formatoReal = mimeSc.includes('mp4') || mimeSc.includes('aac') || esHls ? 'm4a' : 'mp3';
+        console.log(`[Nivel 2 SoundCloud Éxito]: "${tr.title}" (${durSeg}s, ${esHls ? 'HLS' : 'MP3'}, formatoReal=${formatoReal})`);
         return {
           url: streamResp.data.url,
           calidad: '160k',
+          formatoReal,
           nivel: 2,
           proveedor: 'SoundCloud-Direct',
           esHlsSoundCloud: esHls
@@ -713,7 +725,8 @@ async function resolverAudiusDirecto(titulo = '', artista = '', duracionRef = 0)
       console.log(`[Nivel 3 Audius Éxito]: "${tr.title}" (${durSeg}s)`);
       return {
         url: streamUrl,
-        calidad: '320k',
+        calidad: null,
+        formatoReal: 'mp3',
         nivel: 3,
         proveedor: 'Audius-Direct'
       };
@@ -746,6 +759,7 @@ async function resolverInternetArchiveDirecto(titulo = '', artista = '') {
         return {
           url: streamInfo.downloadUrl,
           calidad: '192k',
+          formatoReal: 'mp3',
           nivel: 4,
           proveedor: 'InternetArchive-Direct'
         };
@@ -1027,19 +1041,32 @@ async function resolverAudioConCascada(video, busqueda, formatoDeseado = 'mp3', 
     !videoOficial.videoId.startsWith('itunes_')
   );
 
+  const titBusq = tituloLimpio || titulo || busqueda;
+  const artBusq = artistaPrincipal || artista || '';
+  const durBusq = videoOficial?.duracionRefVerificada || duracionRef || 0;
+  const proveedoresProbados = [];
+
   console.log(`\n----------------------------------------------------------------------`);
-  console.log(`[Cascada Oficial Estudio]: Resolviendo "${consultaOriginal}" (VideoID: ${esYouTubeValido ? videoOficial.videoId : 'N/A'}, Canal: "${videoOficial?.author?.name || 'N/A'}", DurRef: ${videoOficial?.duracionRefVerificada || duracionRef}s, estricto: ${estricto})`);
+  console.log(`[Cascada Oficial Estudio]: query="${consultaOriginal}" | artista="${artBusq || 'N/A'}" | VideoID=${esYouTubeValido ? videoOficial.videoId : 'N/A'} | Canal="${videoOficial?.author?.name || 'N/A'}" | DurRef=${durBusq}s | estricto=${estricto}`);
 
   // 1. Extractor nativo @distube/ytdl-core sobre el video de YouTube (si no está omitido)
   if (esYouTubeValido && !omitir.has('ytdl-native-stream')) {
     const videoUrl = `https://www.youtube.com/watch?v=${videoOficial.videoId}`;
     try {
+      console.log(`[Cascada] Probando proveedor="ytdl-native-stream" para query="${consultaOriginal}" artista="${artBusq}" videoId=${videoOficial.videoId}`);
       const resYtdl = await Promise.race([
         resolverNativoYtdl(videoUrl),
         new Promise((_, reject) => setTimeout(() => reject(new Error('Nivel 1 YTDL Timeout 8s')), 8000))
       ]);
-      if (resYtdl && resYtdl.url) return resYtdl;
+      if (resYtdl && resYtdl.url) {
+        proveedoresProbados.push({ proveedor: 'ytdl-native-stream', resultado: 'ok', videoId: videoOficial.videoId });
+        console.log(`[Cascada] Proveedor="ytdl-native-stream" resultado="ok"`);
+        return { ...resYtdl, proveedoresProbados };
+      }
+      proveedoresProbados.push({ proveedor: 'ytdl-native-stream', resultado: 'sin_audio', videoId: videoOficial.videoId });
+      console.warn(`[Cascada] Proveedor="ytdl-native-stream" resultado="sin_audio"`);
     } catch (e1) {
+      proveedoresProbados.push({ proveedor: 'ytdl-native-stream', resultado: 'error', detalle: e1.message, videoId: videoOficial.videoId });
       console.warn(`[Nivel 1 YTDL Oficial]: Falló para ${videoOficial.videoId} (${e1.message})`);
     }
 
@@ -1048,59 +1075,98 @@ async function resolverAudioConCascada(video, busqueda, formatoDeseado = 'mp3', 
       try {
         const altVid = await buscarVideoOriginalEnYouTube(titulo, artista, duracionRef, isrc);
         if (altVid && altVid.videoId && altVid.videoId !== videoOficial.videoId) {
+          console.log(`[Cascada] Probando proveedor="ytdl-native-stream-alt" para query="${consultaOriginal}" artista="${artBusq}" videoId=${altVid.videoId}`);
           const resAltYtdl = await Promise.race([
             resolverNativoYtdl(`https://www.youtube.com/watch?v=${altVid.videoId}`),
             new Promise((_, reject) => setTimeout(() => reject(new Error('Nivel 1B YTDL Timeout 8s')), 8000))
           ]);
-          if (resAltYtdl && resAltYtdl.url) return resAltYtdl;
+          if (resAltYtdl && resAltYtdl.url) {
+            proveedoresProbados.push({ proveedor: 'ytdl-native-stream-alt', resultado: 'ok', videoId: altVid.videoId });
+            console.log(`[Cascada] Proveedor="ytdl-native-stream-alt" resultado="ok"`);
+            return { ...resAltYtdl, proveedoresProbados };
+          }
+          proveedoresProbados.push({ proveedor: 'ytdl-native-stream-alt', resultado: 'sin_audio', videoId: altVid.videoId });
         }
-      } catch (_) {}
+      } catch (e1b) {
+        proveedoresProbados.push({ proveedor: 'ytdl-native-stream-alt', resultado: 'error', detalle: e1b.message });
+      }
     }
+  } else {
+    proveedoresProbados.push({
+      proveedor: 'ytdl-native-stream',
+      resultado: omitir.has('ytdl-native-stream') ? 'omitido' : 'sin_video_id'
+    });
   }
-
-  const titBusq = tituloLimpio || titulo || busqueda;
-  const artBusq = artistaPrincipal || artista || '';
-  const durBusq = videoOficial?.duracionRefVerificada || duracionRef || 0;
 
   // En modo estricto (importación de Spotify), NUNCA sustituir con SoundCloud/Audius/IA
   // para evitar descargar covers, imitadores o audios con otra voz.
   if (estricto) {
     console.warn(`[Cascada Oficial]: Modo estricto activo — omitiendo fuentes no oficiales para "${artBusq} - ${titBusq}".`);
-    return null;
+    return { url: null, proveedoresProbados };
   }
 
   // 2. SoundCloud API v2 (Streams MP3/HLS sin cifrado)
   if (!omitir.has('SoundCloud-Direct')) {
     try {
+      console.log(`[Cascada] Probando proveedor="SoundCloud-Direct" para query="${titBusq}" artista="${artBusq}"`);
       const resSc = await resolverSoundCloudDirecto(titBusq, artBusq, durBusq);
-      if (resSc && resSc.url) return resSc;
+      if (resSc && resSc.url) {
+        proveedoresProbados.push({ proveedor: 'SoundCloud-Direct', resultado: 'ok' });
+        console.log(`[Cascada] Proveedor="SoundCloud-Direct" resultado="ok"`);
+        return { ...resSc, proveedoresProbados };
+      }
+      proveedoresProbados.push({ proveedor: 'SoundCloud-Direct', resultado: 'sin_coincidencia' });
+      console.warn(`[Cascada] Proveedor="SoundCloud-Direct" resultado="sin_coincidencia"`);
     } catch (e2) {
+      proveedoresProbados.push({ proveedor: 'SoundCloud-Direct', resultado: 'error', detalle: e2.message });
       console.warn(`[Nivel 2 SoundCloud]: Pasando a Nivel 3 (${e2.message})`);
     }
+  } else {
+    proveedoresProbados.push({ proveedor: 'SoundCloud-Direct', resultado: 'omitido' });
   }
 
   // 3. Audius Discovery API (MP3 completos)
   if (!omitir.has('Audius-Direct')) {
     try {
+      console.log(`[Cascada] Probando proveedor="Audius-Direct" para query="${titBusq}" artista="${artBusq}"`);
       const resAud = await resolverAudiusDirecto(titBusq, artBusq, durBusq);
-      if (resAud && resAud.url) return resAud;
+      if (resAud && resAud.url) {
+        proveedoresProbados.push({ proveedor: 'Audius-Direct', resultado: 'ok' });
+        console.log(`[Cascada] Proveedor="Audius-Direct" resultado="ok"`);
+        return { ...resAud, proveedoresProbados };
+      }
+      proveedoresProbados.push({ proveedor: 'Audius-Direct', resultado: 'sin_coincidencia' });
+      console.warn(`[Cascada] Proveedor="Audius-Direct" resultado="sin_coincidencia"`);
     } catch (e3) {
+      proveedoresProbados.push({ proveedor: 'Audius-Direct', resultado: 'error', detalle: e3.message });
       console.warn(`[Nivel 3 Audius]: Pasando a Nivel 4 (${e3.message})`);
     }
+  } else {
+    proveedoresProbados.push({ proveedor: 'Audius-Direct', resultado: 'omitido' });
   }
 
   // 4. Internet Archive (MP3 de dominio público / archivos abiertos)
   if (!omitir.has('InternetArchive-Direct')) {
     try {
+      console.log(`[Cascada] Probando proveedor="InternetArchive-Direct" para query="${titBusq}" artista="${artBusq}"`);
       const resIa = await resolverInternetArchiveDirecto(titBusq, artBusq);
-      if (resIa && resIa.url) return resIa;
+      if (resIa && resIa.url) {
+        proveedoresProbados.push({ proveedor: 'InternetArchive-Direct', resultado: 'ok' });
+        console.log(`[Cascada] Proveedor="InternetArchive-Direct" resultado="ok"`);
+        return { ...resIa, proveedoresProbados };
+      }
+      proveedoresProbados.push({ proveedor: 'InternetArchive-Direct', resultado: 'sin_coincidencia' });
+      console.warn(`[Cascada] Proveedor="InternetArchive-Direct" resultado="sin_coincidencia"`);
     } catch (e4) {
+      proveedoresProbados.push({ proveedor: 'InternetArchive-Direct', resultado: 'error', detalle: e4.message });
       console.warn(`[Nivel 4 IA]: Falló (${e4.message})`);
     }
+  } else {
+    proveedoresProbados.push({ proveedor: 'InternetArchive-Direct', resultado: 'omitido' });
   }
 
-  console.error(`[Cascada Oficial]: No se pudo extraer el audio para "${artBusq} - ${titBusq}".`);
-  return null;
+  console.error(`[Cascada Oficial]: No se pudo extraer el audio para query="${titBusq}" artista="${artBusq}". Proveedores probados: ${JSON.stringify(proveedoresProbados)}`);
+  return { url: null, proveedoresProbados };
 }
 
 /**

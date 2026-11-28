@@ -90,8 +90,8 @@ app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
     server: 'servidor-musica',
-    version: 'v5.3.0',
-    cacheVersion: 'app-musica-v5.3.0',
+    version: 'v5.3.1',
+    cacheVersion: 'app-musica-v5.3.1',
     port: PUERTO,
     mode: 'client-direct-download + direct-link-resolver'
   });
@@ -757,10 +757,12 @@ app.get('/api/obtener-enlace', async (req, res) => {
     const resultadoAudio = await resolverAudioConCascada(video, busqueda, formatoDeseado, { estricto: modoEstricto });
 
     if (!resultadoAudio || !resultadoAudio.url) {
-      console.warn(`[Aviso Cascada Oficial]: Audio oficial no disponible para "${busqueda}".`);
-      return finalizar(404, {
-        error: true,
-        mensaje: 'Audio oficial de estudio no disponible'
+      const proveedoresProbados = resultadoAudio?.proveedoresProbados || [];
+      console.warn(`[Aviso Cascada Oficial] /api/obtener-enlace: Audio no disponible para query="${busqueda}" artista="${artistaSugerido}" | proveedoresProbados=${JSON.stringify(proveedoresProbados)}`);
+      return finalizar(502, {
+        error: 'Audio oficial de estudio no disponible',
+        mensaje: 'Audio oficial de estudio no disponible',
+        proveedoresProbados
       });
     }
 
@@ -774,12 +776,15 @@ app.get('/api/obtener-enlace', async (req, res) => {
 
     console.log(`[Éxito Cascada]: Enlace entregado al cliente (${resultadoAudio.calidad} / ${resultadoAudio.proveedor}): ${downloadUrlFinal.substring(0, 80)}...`);
 
+    const formatoReal = resultadoAudio.formatoReal || (resultadoAudio.proveedor === 'ytdl-native-stream' ? 'm4a' : 'mp3');
+
     return finalizar(200, {
       titulo: trackTitle,
       artista: trackArtist,
       duracion: trackDuration,
       downloadUrl: downloadUrlFinal,
       calidad: resultadoAudio.calidad,
+      formatoReal,
       proveedor: resultadoAudio.proveedor
     });
 
@@ -978,6 +983,8 @@ app.get('/api/proxy-stream', async (req, res) => {
   const busqueda = (req.query.q || req.query.titulo || '').trim();
   const artistaParam = (req.query.artist || req.query.artista || '').trim();
 
+  let proveedoresProbados = [];
+
   // Si no se proporciona URL directa pero sí videoId o q, resolver la pista completa
   if (!audioUrl && (videoId || busqueda)) {
     try {
@@ -1009,6 +1016,9 @@ app.get('/api/proxy-stream', async (req, res) => {
       if (video) {
         const formato = (req.query.formato || 'mp3').toLowerCase();
         const resCascada = await resolverAudioConCascada(video, busqueda || video.title, formato);
+        if (Array.isArray(resCascada?.proveedoresProbados)) {
+          proveedoresProbados = resCascada.proveedoresProbados;
+        }
         if (resCascada && resCascada.url) {
           audioUrl = resCascada.url;
           console.log(`[/api/proxy-stream]: Audio completo resuelto vía ${resCascada.proveedor}`);
@@ -1027,7 +1037,11 @@ app.get('/api/proxy-stream', async (req, res) => {
 
   if (!audioUrl) {
     if (videoId || busqueda) {
-      return res.status(404).json({ error: 'Audio no disponible temporalmente para esta pista.' });
+      console.warn(`[/api/proxy-stream]: Audio no disponible para query="${busqueda}" artista="${artistaParam}" | proveedoresProbados=${JSON.stringify(proveedoresProbados)}`);
+      return res.status(502).json({
+        error: 'Audio no disponible temporalmente para esta pista.',
+        proveedoresProbados
+      });
     }
     return res.status(400).json({ error: 'Debes enviar el parámetro ?url= o ?videoId= o ?q=' });
   }
@@ -1216,12 +1230,12 @@ app.get('/api/descargar-cancion', async (req, res) => {
     }
   }, 65000);
 
-  const responderError = (status, mensaje) => {
+  const responderError = (status, mensaje, extra = {}) => {
     clearTimeout(timeoutGuard);
     if (!respondido && !res.headersSent) {
       respondido = true;
       if (streamActivo && typeof streamActivo.destroy === 'function') streamActivo.destroy();
-      return res.status(status).json({ error: true, mensaje });
+      return res.status(status).json({ error: mensaje, mensaje, ...extra });
     }
   };
 
@@ -1329,7 +1343,9 @@ app.get('/api/descargar-cancion', async (req, res) => {
     let resultadoAudio = await resolverAudioConCascada(video, busqueda, formatoDeseado, { estricto: modoEstricto });
 
     if (!resultadoAudio || !resultadoAudio.url) {
-      return responderError(404, 'Audio oficial de estudio no disponible');
+      const proveedoresProbados = resultadoAudio?.proveedoresProbados || [];
+      console.warn(`[Aviso Cascada Oficial] /api/descargar-cancion: Audio no disponible para query="${busqueda}" artista="${artistaSugerido}" | proveedoresProbados=${JSON.stringify(proveedoresProbados)}`);
+      return responderError(502, 'Audio oficial de estudio no disponible', { proveedoresProbados });
     }
 
     let downloadUrl = resultadoAudio.url.replace(/^http:\/\//i, 'https://');
@@ -1562,7 +1578,7 @@ app.use((req, res, next) => {
 app.get('/api/ota/version.json', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
   res.status(200).json({
-    version: (process.env.OTA_BUNDLE_VERSION || '5.3.0').trim(),
+    version: (process.env.OTA_BUNDLE_VERSION || '5.3.1').trim(),
     bundleUrl: (process.env.OTA_BUNDLE_URL || '').trim(),
     notes: (process.env.OTA_NOTES || '').trim(),
     updatedAt: new Date().toISOString()
