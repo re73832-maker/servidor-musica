@@ -15,8 +15,10 @@ async function obtenerClienteYTMusic() {
   if (ytmusicInstancia) return ytmusicInstancia;
   if (!ytmusicInitPromise) {
     const cliente = new YTMusic();
-    ytmusicInitPromise = cliente
-      .initialize()
+    ytmusicInitPromise = Promise.race([
+      cliente.initialize(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout YTMusic initialize 8s')), 8000))
+    ])
       .then(() => {
         ytmusicInstancia = cliente;
         return cliente;
