@@ -556,11 +556,13 @@ async function resolverNativoYtdl(videoUrl) {
     ]);
 
     if (!info || !Array.isArray(info.formats) || info.formats.length === 0) {
-      return null;
+      return { url: null, errorDetalle: 'ytdl.getInfo devolvió 0 formatos' };
     }
 
     const audioFormats = info.formats.filter((f) => f.hasAudio && f.url);
-    if (audioFormats.length === 0) return null;
+    if (audioFormats.length === 0) {
+      return { url: null, errorDetalle: `Sin formatos con audio/url (total formatos: ${info.formats.length})` };
+    }
 
     const audioOnly = audioFormats.filter((f) => !f.hasVideo);
     const lista = audioOnly.length > 0 ? audioOnly : audioFormats;
@@ -593,10 +595,12 @@ async function resolverNativoYtdl(videoUrl) {
         proveedor: 'ytdl-native-stream'
       };
     }
+    return { url: null, errorDetalle: 'mejorFormato sin url' };
   } catch (err) {
-    console.warn(`[Nivel 1 Aviso]: ytdl-core no pudo extraer enlace:`, err.message || err);
+    const detalle = err?.message || String(err);
+    console.warn(`[Nivel 1 Aviso]: ytdl-core no pudo extraer enlace:`, detalle);
+    return { url: null, errorDetalle: detalle };
   }
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,8 +1067,13 @@ async function resolverAudioConCascada(video, busqueda, formatoDeseado = 'mp3', 
         console.log(`[Cascada] Proveedor="ytdl-native-stream" resultado="ok"`);
         return { ...resYtdl, proveedoresProbados };
       }
-      proveedoresProbados.push({ proveedor: 'ytdl-native-stream', resultado: 'sin_audio', videoId: videoOficial.videoId });
-      console.warn(`[Cascada] Proveedor="ytdl-native-stream" resultado="sin_audio"`);
+      proveedoresProbados.push({
+        proveedor: 'ytdl-native-stream',
+        resultado: resYtdl?.errorDetalle ? 'error' : 'sin_audio',
+        ...(resYtdl?.errorDetalle ? { detalle: resYtdl.errorDetalle } : {}),
+        videoId: videoOficial.videoId
+      });
+      console.warn(`[Cascada] Proveedor="ytdl-native-stream" resultado="${resYtdl?.errorDetalle ? 'error' : 'sin_audio'}" detalle="${resYtdl?.errorDetalle || ''}"`);
     } catch (e1) {
       proveedoresProbados.push({ proveedor: 'ytdl-native-stream', resultado: 'error', detalle: e1.message, videoId: videoOficial.videoId });
       console.warn(`[Nivel 1 YTDL Oficial]: Falló para ${videoOficial.videoId} (${e1.message})`);
@@ -1073,7 +1082,10 @@ async function resolverAudioConCascada(video, busqueda, formatoDeseado = 'mp3', 
     // Si el videoId vino del cliente y falló, intentar localizar otro videoId oficial alternativo
     if (!estricto && !videoOficial.esVerificadoOficial && (titulo || artista)) {
       try {
-        const altVid = await buscarVideoOriginalEnYouTube(titulo, artista, duracionRef, isrc);
+        const altVid = await Promise.race([
+          buscarVideoOriginalEnYouTube(titulo, artista, duracionRef, isrc),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout buscarVideoOriginalEnYouTube 10s')), 10000))
+        ]);
         if (altVid && altVid.videoId && altVid.videoId !== videoOficial.videoId) {
           console.log(`[Cascada] Probando proveedor="ytdl-native-stream-alt" para query="${consultaOriginal}" artista="${artBusq}" videoId=${altVid.videoId}`);
           const resAltYtdl = await Promise.race([
@@ -1085,7 +1097,12 @@ async function resolverAudioConCascada(video, busqueda, formatoDeseado = 'mp3', 
             console.log(`[Cascada] Proveedor="ytdl-native-stream-alt" resultado="ok"`);
             return { ...resAltYtdl, proveedoresProbados };
           }
-          proveedoresProbados.push({ proveedor: 'ytdl-native-stream-alt', resultado: 'sin_audio', videoId: altVid.videoId });
+          proveedoresProbados.push({
+            proveedor: 'ytdl-native-stream-alt',
+            resultado: resAltYtdl?.errorDetalle ? 'error' : 'sin_audio',
+            ...(resAltYtdl?.errorDetalle ? { detalle: resAltYtdl.errorDetalle } : {}),
+            videoId: altVid.videoId
+          });
         }
       } catch (e1b) {
         proveedoresProbados.push({ proveedor: 'ytdl-native-stream-alt', resultado: 'error', detalle: e1b.message });
