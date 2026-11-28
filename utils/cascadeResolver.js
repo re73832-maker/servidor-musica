@@ -1008,10 +1008,38 @@ async function buscarVideoOriginalEnYouTube(tituloRaw = '', artistaRaw = '', dur
   };
 }
 
+// Caché negativa en memoria (10 min) para videoIds donde ytdl-core agotó el timeout
+const ytdlTimeoutCache = new Map();
+const YTDL_TIMEOUT_TTL_MS = 10 * 60 * 1000;
+
+function esYtdlEnCacheTimeout(videoId) {
+  if (!videoId) return null;
+  const entry = ytdlTimeoutCache.get(videoId);
+  if (!entry) return null;
+  if (Date.now() - entry.timestamp > YTDL_TIMEOUT_TTL_MS) {
+    ytdlTimeoutCache.delete(videoId);
+    return null;
+  }
+  return entry;
+}
+
+function registrarYtdlTimeout(videoId, detalle) {
+  if (!videoId) return;
+  if (ytdlTimeoutCache.size >= 500) {
+    const firstKey = ytdlTimeoutCache.keys().next().value;
+    if (firstKey) ytdlTimeoutCache.delete(firstKey);
+  }
+  ytdlTimeoutCache.set(videoId, { timestamp: Date.now(), detalle });
+}
+
 // ---------------------------------------------------------------------------
 // FUNCIÓN MAESTRA EN CASCADA (YouTube + SoundCloud + Audius + Internet Archive)
 // ---------------------------------------------------------------------------
 async function resolverAudioConCascada(video, busqueda, formatoDeseado = 'mp3', opciones = {}) {
+  const CASCADA_TIMEOUT_MS = Number(opciones.timeoutGlobalMs || 15000);
+  const deadlineAt = Date.now() + CASCADA_TIMEOUT_MS;
+  const tiempoRestanteMs = () => Math.max(0, deadlineAt - Date.now());
+
   const formato = normalizarFormato(formatoDeseado);
   const estricto = Boolean(opciones.estricto || video?.estricto);
   const omitir = new Set(Array.isArray(opciones.omitirProveedores) ? opciones.omitirProveedores : []);
@@ -1035,9 +1063,21 @@ async function resolverAudioConCascada(video, busqueda, formatoDeseado = 'mp3', 
     !video.videoId.startsWith('itunes_')
   );
 
+  const proveedoresProbados = [];
+
   let videoOficial = video;
   if (!videoOficial || (!videoOficial.esVerificadoOficial && (estricto || !tieneVideoIdDirecto))) {
-    videoOficial = await buscarVideoOriginalEnYouTube(titulo, artista, duracionRef, isrc);
+    const rest = tiempoRestanteMs();
+    if (rest > 500) {
+      try {
+        videoOficial = await Promise.race([
+          buscarVideoOriginalEnYouTube(titulo, artista, duracionRef, isrc),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout búsqueda previa en cascada')), rest))
+        ]);
+      } catch (_) {
+        videoOficial = null;
+      }
+    }
   }
 
   const esYouTubeValido = Boolean(
@@ -1050,65 +1090,105 @@ async function resolverAudioConCascada(video, busqueda, formatoDeseado = 'mp3', 
   const titBusq = tituloLimpio || titulo || busqueda;
   const artBusq = artistaPrincipal || artista || '';
   const durBusq = videoOficial?.duracionRefVerificada || duracionRef || 0;
-  const proveedoresProbados = [];
 
   console.log(`\n----------------------------------------------------------------------`);
-  console.log(`[Cascada Oficial Estudio]: query="${consultaOriginal}" | artista="${artBusq || 'N/A'}" | VideoID=${esYouTubeValido ? videoOficial.videoId : 'N/A'} | Canal="${videoOficial?.author?.name || 'N/A'}" | DurRef=${durBusq}s | estricto=${estricto}`);
+  console.log(`[Cascada Oficial Estudio]: query="${consultaOriginal}" | artista="${artBusq || 'N/A'}" | VideoID=${esYouTubeValido ? videoOficial.videoId : 'N/A'} | Canal="${videoOficial?.author?.name || 'N/A'}" | DurRef=${durBusq}s | estricto=${estricto} | tope=${CASCADA_TIMEOUT_MS}ms`);
 
   // 1. Extractor nativo @distube/ytdl-core sobre el video de YouTube (si no está omitido)
   if (esYouTubeValido && !omitir.has('ytdl-native-stream')) {
-    const videoUrl = `https://www.youtube.com/watch?v=${videoOficial.videoId}`;
-    try {
-      console.log(`[Cascada] Probando proveedor="ytdl-native-stream" para query="${consultaOriginal}" artista="${artBusq}" videoId=${videoOficial.videoId}`);
-      const resYtdl = await Promise.race([
-        resolverNativoYtdl(videoUrl),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Nivel 1 YTDL Timeout 8s')), 8000))
-      ]);
-      if (resYtdl && resYtdl.url) {
-        proveedoresProbados.push({ proveedor: 'ytdl-native-stream', resultado: 'ok', videoId: videoOficial.videoId });
-        console.log(`[Cascada] Proveedor="ytdl-native-stream" resultado="ok"`);
-        return { ...resYtdl, proveedoresProbados };
-      }
+    const cacheTimeout = esYtdlEnCacheTimeout(videoOficial.videoId);
+    if (cacheTimeout) {
       proveedoresProbados.push({
         proveedor: 'ytdl-native-stream',
-        resultado: resYtdl?.errorDetalle ? 'error' : 'sin_audio',
-        ...(resYtdl?.errorDetalle ? { detalle: resYtdl.errorDetalle } : {}),
+        resultado: 'timeout_cache',
+        detalle: `Omitido por timeout reciente (<10m): ${cacheTimeout.detalle}`,
         videoId: videoOficial.videoId
       });
-      console.warn(`[Cascada] Proveedor="ytdl-native-stream" resultado="${resYtdl?.errorDetalle ? 'error' : 'sin_audio'}" detalle="${resYtdl?.errorDetalle || ''}"`);
-    } catch (e1) {
-      proveedoresProbados.push({ proveedor: 'ytdl-native-stream', resultado: 'error', detalle: e1.message, videoId: videoOficial.videoId });
-      console.warn(`[Nivel 1 YTDL Oficial]: Falló para ${videoOficial.videoId} (${e1.message})`);
-    }
-
-    // Si el videoId vino del cliente y falló, intentar localizar otro videoId oficial alternativo
-    if (!estricto && !videoOficial.esVerificadoOficial && (titulo || artista)) {
+      console.warn(`[Cascada] Proveedor="ytdl-native-stream" resultado="timeout_cache" videoId=${videoOficial.videoId}`);
+    } else if (tiempoRestanteMs() > 300) {
+      const videoUrl = `https://www.youtube.com/watch?v=${videoOficial.videoId}`;
+      const ytdlLimitMs = Math.min(8000, tiempoRestanteMs());
       try {
-        const altVid = await Promise.race([
-          buscarVideoOriginalEnYouTube(titulo, artista, duracionRef, isrc),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout buscarVideoOriginalEnYouTube 10s')), 10000))
+        console.log(`[Cascada] Probando proveedor="ytdl-native-stream" para query="${consultaOriginal}" artista="${artBusq}" videoId=${videoOficial.videoId}`);
+        const resYtdl = await Promise.race([
+          resolverNativoYtdl(videoUrl),
+          new Promise((_, reject) => setTimeout(() => reject(new Error(`Nivel 1 YTDL Timeout ${Math.round(ytdlLimitMs / 1000)}s`)), ytdlLimitMs))
         ]);
-        if (altVid && altVid.videoId && altVid.videoId !== videoOficial.videoId) {
-          console.log(`[Cascada] Probando proveedor="ytdl-native-stream-alt" para query="${consultaOriginal}" artista="${artBusq}" videoId=${altVid.videoId}`);
-          const resAltYtdl = await Promise.race([
-            resolverNativoYtdl(`https://www.youtube.com/watch?v=${altVid.videoId}`),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Nivel 1B YTDL Timeout 8s')), 8000))
-          ]);
-          if (resAltYtdl && resAltYtdl.url) {
-            proveedoresProbados.push({ proveedor: 'ytdl-native-stream-alt', resultado: 'ok', videoId: altVid.videoId });
-            console.log(`[Cascada] Proveedor="ytdl-native-stream-alt" resultado="ok"`);
-            return { ...resAltYtdl, proveedoresProbados };
-          }
-          proveedoresProbados.push({
-            proveedor: 'ytdl-native-stream-alt',
-            resultado: resAltYtdl?.errorDetalle ? 'error' : 'sin_audio',
-            ...(resAltYtdl?.errorDetalle ? { detalle: resAltYtdl.errorDetalle } : {}),
-            videoId: altVid.videoId
-          });
+        if (resYtdl && resYtdl.url) {
+          proveedoresProbados.push({ proveedor: 'ytdl-native-stream', resultado: 'ok', videoId: videoOficial.videoId });
+          console.log(`[Cascada] Proveedor="ytdl-native-stream" resultado="ok"`);
+          return { ...resYtdl, proveedoresProbados };
         }
-      } catch (e1b) {
-        proveedoresProbados.push({ proveedor: 'ytdl-native-stream-alt', resultado: 'error', detalle: e1b.message });
+        const detalleYtdl = resYtdl?.errorDetalle || '';
+        if (/timeout/i.test(detalleYtdl)) {
+          registrarYtdlTimeout(videoOficial.videoId, detalleYtdl);
+        }
+        proveedoresProbados.push({
+          proveedor: 'ytdl-native-stream',
+          resultado: detalleYtdl ? 'error' : 'sin_audio',
+          ...(detalleYtdl ? { detalle: detalleYtdl } : {}),
+          videoId: videoOficial.videoId
+        });
+        console.warn(`[Cascada] Proveedor="ytdl-native-stream" resultado="${detalleYtdl ? 'error' : 'sin_audio'}" detalle="${detalleYtdl}"`);
+      } catch (e1) {
+        if (/timeout/i.test(e1.message || '')) {
+          registrarYtdlTimeout(videoOficial.videoId, e1.message);
+        }
+        proveedoresProbados.push({ proveedor: 'ytdl-native-stream', resultado: 'error', detalle: e1.message, videoId: videoOficial.videoId });
+        console.warn(`[Nivel 1 YTDL Oficial]: Falló para ${videoOficial.videoId} (${e1.message})`);
       }
+
+      // Si el videoId vino del cliente y falló, intentar localizar otro videoId oficial alternativo (si queda tiempo suficiente)
+      if (!estricto && !videoOficial.esVerificadoOficial && (titulo || artista) && tiempoRestanteMs() > 3500) {
+        try {
+          const altVid = await Promise.race([
+            buscarVideoOriginalEnYouTube(titulo, artista, duracionRef, isrc),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout buscarVideoOriginalEnYouTube')), Math.min(5000, tiempoRestanteMs())))
+          ]);
+          if (altVid && altVid.videoId && altVid.videoId !== videoOficial.videoId) {
+            const altTimeoutCache = esYtdlEnCacheTimeout(altVid.videoId);
+            if (altTimeoutCache) {
+              proveedoresProbados.push({
+                proveedor: 'ytdl-native-stream-alt',
+                resultado: 'timeout_cache',
+                detalle: `Omitido por timeout reciente (<10m): ${altTimeoutCache.detalle}`,
+                videoId: altVid.videoId
+              });
+            } else if (tiempoRestanteMs() > 500) {
+              console.log(`[Cascada] Probando proveedor="ytdl-native-stream-alt" para query="${consultaOriginal}" artista="${artBusq}" videoId=${altVid.videoId}`);
+              const altLimitMs = Math.min(6000, tiempoRestanteMs());
+              const resAltYtdl = await Promise.race([
+                resolverNativoYtdl(`https://www.youtube.com/watch?v=${altVid.videoId}`),
+                new Promise((_, reject) => setTimeout(() => reject(new Error(`Nivel 1B YTDL Timeout ${Math.round(altLimitMs / 1000)}s`)), altLimitMs))
+              ]);
+              if (resAltYtdl && resAltYtdl.url) {
+                proveedoresProbados.push({ proveedor: 'ytdl-native-stream-alt', resultado: 'ok', videoId: altVid.videoId });
+                console.log(`[Cascada] Proveedor="ytdl-native-stream-alt" resultado="ok"`);
+                return { ...resAltYtdl, proveedoresProbados };
+              }
+              const altDetalle = resAltYtdl?.errorDetalle || '';
+              if (/timeout/i.test(altDetalle)) {
+                registrarYtdlTimeout(altVid.videoId, altDetalle);
+              }
+              proveedoresProbados.push({
+                proveedor: 'ytdl-native-stream-alt',
+                resultado: altDetalle ? 'error' : 'sin_audio',
+                ...(altDetalle ? { detalle: altDetalle } : {}),
+                videoId: altVid.videoId
+              });
+            }
+          }
+        } catch (e1b) {
+          proveedoresProbados.push({ proveedor: 'ytdl-native-stream-alt', resultado: 'error', detalle: e1b.message });
+        }
+      }
+    } else {
+      proveedoresProbados.push({
+        proveedor: 'ytdl-native-stream',
+        resultado: 'no_alcanzo_a_responder',
+        detalle: 'Tope global de cascada agotado antes de iniciar',
+        videoId: videoOficial.videoId
+      });
     }
   } else {
     proveedoresProbados.push({
@@ -1118,70 +1198,102 @@ async function resolverAudioConCascada(video, busqueda, formatoDeseado = 'mp3', 
   }
 
   // En modo estricto (importación de Spotify), NUNCA sustituir con SoundCloud/Audius/IA
-  // para evitar descargar covers, imitadores o audios con otra voz.
   if (estricto) {
     console.warn(`[Cascada Oficial]: Modo estricto activo — omitiendo fuentes no oficiales para "${artBusq} - ${titBusq}".`);
     return { url: null, proveedoresProbados };
   }
 
-  // 2. SoundCloud API v2 (Streams MP3/HLS sin cifrado)
-  if (!omitir.has('SoundCloud-Direct')) {
-    try {
-      console.log(`[Cascada] Probando proveedor="SoundCloud-Direct" para query="${titBusq}" artista="${artBusq}"`);
-      const resSc = await resolverSoundCloudDirecto(titBusq, artBusq, durBusq);
-      if (resSc && resSc.url) {
-        proveedoresProbados.push({ proveedor: 'SoundCloud-Direct', resultado: 'ok' });
-        console.log(`[Cascada] Proveedor="SoundCloud-Direct" resultado="ok"`);
-        return { ...resSc, proveedoresProbados };
-      }
-      proveedoresProbados.push({ proveedor: 'SoundCloud-Direct', resultado: 'sin_coincidencia' });
-      console.warn(`[Cascada] Proveedor="SoundCloud-Direct" resultado="sin_coincidencia"`);
-    } catch (e2) {
-      proveedoresProbados.push({ proveedor: 'SoundCloud-Direct', resultado: 'error', detalle: e2.message });
-      console.warn(`[Nivel 2 SoundCloud]: Pasando a Nivel 3 (${e2.message})`);
+  // 2. Proveedores de respaldo EN PARALELO (SoundCloud, Audius, Internet Archive) dentro del tope global
+  const respaldos = Array.isArray(opciones.proveedoresRespaldo)
+    ? opciones.proveedoresRespaldo
+    : [
+        { nombre: 'SoundCloud-Direct', fn: () => resolverSoundCloudDirecto(titBusq, artBusq, durBusq) },
+        { nombre: 'Audius-Direct', fn: () => resolverAudiusDirecto(titBusq, artBusq, durBusq) },
+        { nombre: 'InternetArchive-Direct', fn: () => resolverInternetArchiveDirecto(titBusq, artBusq) }
+      ];
+
+  const estadoRespaldos = new Map();
+  const activos = [];
+
+  for (const r of respaldos) {
+    if (omitir.has(r.nombre)) {
+      estadoRespaldos.set(r.nombre, { proveedor: r.nombre, resultado: 'omitido' });
+    } else if (tiempoRestanteMs() <= 50) {
+      estadoRespaldos.set(r.nombre, {
+        proveedor: r.nombre,
+        resultado: 'no_alcanzo_a_responder',
+        detalle: `Tope global de ${Math.round(CASCADA_TIMEOUT_MS / 1000)}s agotado`
+      });
+    } else {
+      estadoRespaldos.set(r.nombre, {
+        proveedor: r.nombre,
+        resultado: 'no_alcanzo_a_responder',
+        detalle: `No alcanzó a responder dentro del tope global de ${Math.round(CASCADA_TIMEOUT_MS / 1000)}s`
+      });
+      activos.push(r);
     }
-  } else {
-    proveedoresProbados.push({ proveedor: 'SoundCloud-Direct', resultado: 'omitido' });
   }
 
-  // 3. Audius Discovery API (MP3 completos)
-  if (!omitir.has('Audius-Direct')) {
-    try {
-      console.log(`[Cascada] Probando proveedor="Audius-Direct" para query="${titBusq}" artista="${artBusq}"`);
-      const resAud = await resolverAudiusDirecto(titBusq, artBusq, durBusq);
-      if (resAud && resAud.url) {
-        proveedoresProbados.push({ proveedor: 'Audius-Direct', resultado: 'ok' });
-        console.log(`[Cascada] Proveedor="Audius-Direct" resultado="ok"`);
-        return { ...resAud, proveedoresProbados };
-      }
-      proveedoresProbados.push({ proveedor: 'Audius-Direct', resultado: 'sin_coincidencia' });
-      console.warn(`[Cascada] Proveedor="Audius-Direct" resultado="sin_coincidencia"`);
-    } catch (e3) {
-      proveedoresProbados.push({ proveedor: 'Audius-Direct', resultado: 'error', detalle: e3.message });
-      console.warn(`[Nivel 3 Audius]: Pasando a Nivel 4 (${e3.message})`);
-    }
-  } else {
-    proveedoresProbados.push({ proveedor: 'Audius-Direct', resultado: 'omitido' });
-  }
+  if (activos.length > 0) {
+    console.log(`[Cascada] Ejecutando ${activos.length} respaldos en paralelo (${activos.map((a) => a.nombre).join(', ')}) | restante=${tiempoRestanteMs()}ms`);
 
-  // 4. Internet Archive (MP3 de dominio público / archivos abiertos)
-  if (!omitir.has('InternetArchive-Direct')) {
-    try {
-      console.log(`[Cascada] Probando proveedor="InternetArchive-Direct" para query="${titBusq}" artista="${artBusq}"`);
-      const resIa = await resolverInternetArchiveDirecto(titBusq, artBusq);
-      if (resIa && resIa.url) {
-        proveedoresProbados.push({ proveedor: 'InternetArchive-Direct', resultado: 'ok' });
-        console.log(`[Cascada] Proveedor="InternetArchive-Direct" resultado="ok"`);
-        return { ...resIa, proveedoresProbados };
+    const ganador = await new Promise((resolve) => {
+      let pendientes = activos.length;
+      let resuelto = false;
+
+      const timer = setTimeout(() => {
+        if (!resuelto) {
+          resuelto = true;
+          resolve(null);
+        }
+      }, tiempoRestanteMs());
+      if (typeof timer.unref === 'function') timer.unref();
+
+      for (const r of activos) {
+        Promise.resolve()
+          .then(() => r.fn())
+          .then((res) => {
+            if (res && res.url) {
+              estadoRespaldos.set(r.nombre, { proveedor: r.nombre, resultado: 'ok' });
+              if (!resuelto) {
+                resuelto = true;
+                clearTimeout(timer);
+                resolve(res);
+              }
+            } else {
+              estadoRespaldos.set(r.nombre, { proveedor: r.nombre, resultado: 'sin_coincidencia' });
+            }
+          })
+          .catch((err) => {
+            estadoRespaldos.set(r.nombre, {
+              proveedor: r.nombre,
+              resultado: 'error',
+              detalle: err?.message || String(err)
+            });
+          })
+          .finally(() => {
+            pendientes -= 1;
+            if (pendientes === 0 && !resuelto) {
+              resuelto = true;
+              clearTimeout(timer);
+              resolve(null);
+            }
+          });
       }
-      proveedoresProbados.push({ proveedor: 'InternetArchive-Direct', resultado: 'sin_coincidencia' });
-      console.warn(`[Cascada] Proveedor="InternetArchive-Direct" resultado="sin_coincidencia"`);
-    } catch (e4) {
-      proveedoresProbados.push({ proveedor: 'InternetArchive-Direct', resultado: 'error', detalle: e4.message });
-      console.warn(`[Nivel 4 IA]: Falló (${e4.message})`);
+    });
+
+    for (const r of respaldos) {
+      proveedoresProbados.push(estadoRespaldos.get(r.nombre));
+    }
+
+    if (ganador && ganador.url) {
+      console.log(`[Cascada] Proveedor ganador="${ganador.proveedor}" resultado="ok"`);
+      return { ...ganador, proveedoresProbados };
     }
   } else {
-    proveedoresProbados.push({ proveedor: 'InternetArchive-Direct', resultado: 'omitido' });
+    for (const r of respaldos) {
+      proveedoresProbados.push(estadoRespaldos.get(r.nombre));
+    }
   }
 
   console.error(`[Cascada Oficial]: No se pudo extraer el audio para query="${titBusq}" artista="${artBusq}". Proveedores probados: ${JSON.stringify(proveedoresProbados)}`);
